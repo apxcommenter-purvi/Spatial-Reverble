@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Spatial Reverb Engine</title>
+</head>
+<body>
+  <script>
+    // Spatial Hall Reverb — exact main.js engine (100% offline, locked defaults)
+    (function () {
+      let inputChunks = [];
+      let sourceBuffer = null;
+      let renderedBuffer = null;
+      let renderedWavBytes = null;
+      let activeSource = null;
+      let playbackCtx = null;
+
+      function notifyProgress(phase, progress) {
+        if (window.AndroidBridge && window.AndroidBridge.onProgress) {
+          window.AndroidBridge.onProgress(phase, progress);
+        }
+      }
+
+      function notifyError(msg) {
+        if (window.AndroidBridge && window.AndroidBridge.onError) {
+          window.AndroidBridge.onError(String(msg));
+        }
+      }
+
+      // ── WAV Encoder ─────────────────────────────────────────────
+      function encodeWAV(buf) {
+        const nCh = buf.numberOfChannels, sr = buf.sampleRate, n = buf.length;
+        const blk = nCh * 2, data = n * blk, ab = new ArrayBuffer(44 + data), v = new DataView(ab);
+        const ws = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+        ws(0, 'RIFF'); v.setUint32(4, 36 + data, true); ws(8, 'WAVE');
+        ws(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true);
+        v.setUint16(22, nCh, true); v.setUint32(24, sr, true); v.setUint32(28, sr * blk, true);
+        v.setUint16(32, blk, true); v.setUint16(34, 16, true);
+        ws(36, 'data'); v.setUint32(40, data, true);
+        let off = 44;
+        for (let i = 0; i < n; i++) for (let c = 0; c < nCh; c++) {
+          const s = Math.max(-1, Math.min(1, buf.getChannelData(c)[i]));
+          v.setInt16(off, s < 0 ? s * 0x8000 : s * 0x7FFF, true); off += 2;
+        }
+        return new Uint8Array(ab);
+      }
+
+      // ── Hall Reverb IR ──────────────────────────────────────────
+      function makeHallIR(ctx, decaySec, predelayMs) {
+        const sr = ctx.sampleRate;
+        const pd = Math.floor(sr * predelayMs / 1000);
+        const total = Math.floor(sr * decaySec) + pd;
+        const ir = ctx.createBuffer(2, total, sr);
+        const airA = Math.exp(-2 * Math.PI * 9500 / sr);
+        for (let ch = 0; ch < 2; ch++) {
+          const d = ir.getChannelData(ch);
+          for (let i = 0; i < pd; i++) d[i] = 0;
+          const tail = total - pd;
+          for (let i = 0; i < tail; i++)
+            d[pd + i] = (Math.random() * 2 - 1) * Math.exp(-6.9 * i / tail);
+          let y = 0;
+          for (let i = pd; i < total; i++) { y = airA * y + (1 - airA) * d[i]; d[i] = d[i] * 0.4 + y * 0.6; }
+          if (ch === 1) {
+            const sh = Math.floor(sr * 0.006);
+            for (let i = total - 1; i >= pd + sh; i--) d[i] = d[i - sh];
+            for (let i = pd; i < pd + sh; i++) d[i] = 0;
+          }
+          let peak = 0;
+          for (let i = 0; i < total; i++) peak = Math.max(peak, Math.abs(d[i]));
+          if (peak > 0) for (let i = 0; i < total; i++) d[i] = d[i] / peak * 0.88;
+        }
+        return ir;
+      }
+
+      // ── M-S Widening ────────────────────────────────────────────
+      function applyMSWiden(buf, w) {
+        const L = buf.getChannelData(0), R = buf.getChannelData(1);
+        for (let i = 0; i < buf.length; i++) {
+          const m = (L[i] + R[i]) * 0.5, s = (L[i] - R[i]) * 0.5;
+          L[i] = m + w * s; R[i] = m - w * s;
+        }
+      }
+
+      // ── Peak Normalize ──────────────────────────────────────────
+      function normalizePeak(buf, db) {
+        const target = Math.pow(10, db / 20);
+        let peak = 0;
+        for (let c = 0; c < buf.numberOfChannels; c++) {
+          const d = buf.getChannelData(c);
+          for (let i = 0; i < d.length; i++) peak = Math.max(peak, Math.abs(d[i]));
+        }
+        if (peak > 0) {
+          const sc = target / peak;
+          for (let c = 0; c < buf.numberOfChannels; c++) {
+            const d = buf.getChannelData(c);
+            for (let i = 0; i < d.length; i++) d[i] *= sc;
+          }
+        }
+      }
+
+      function bytesToBase64(bytes) {
+        let bin = '';
+        const step = 0x8000;
+        for (let i = 0; i < bytes.length; i += step) {
+          bin += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
+        }
+        return btoa(bin);
+      }
+
+      async function renderLocked() {
+        const { sampleRate: sr, duration } = sourceBuffer;
+        notifyProgress('Building processing chain...', 0.2);
+
+        const totalFrames = Math.ceil((duration + 4) * sr);
+        const off = new OfflineAudioContext(2, totalFrames, sr);
+        const source = off.createBufferSource();
+        source.buffer = sourceBuffer;
+        // playbackRate 1.0 — no speed/pitch change
+
+        const master = off.createGain();
+        master.gain.value = 0.88;
+        master.connect(off.destination);
+
+        const dryGain = off.createGain();
+        dryGain.gain.value = 0.60;
+        source.connect(dryGain);
+        dryGain.connect(master);
+
+        const preDelay = off.createDelay(0.2);
+        preDelay.delayTime.value = 0.022;
+        const conv = off.createConvolver();
+        conv.buffer = makeHallIR(off, 2.8, 22);
+        const wetGain = off.createGain();
+        wetGain.gain.value = 0.58;
+        source.connect(preDelay);
+        preDelay.connect(conv);
+        conv.connect(wetGain);
+        wetGain.connect(master);
+
+        source.start(0);
+        notifyProgress('Rendering...', 0.28);
+        const estMs = Math.max(250, Math.min(duration * 400, 30000));
+        const t0 = Date.now();
+        const ticker = setInterval(function () {
+          notifyProgress('Rendering...', (28 + Math.min(58, ((Date.now() - t0) / estMs) * 58)) / 100);
+        }, 200);
+
+        let rendered;
+        try { rendered = await off.startRendering(); }
+        finally { clearInterval(ticker); }
+
+        notifyProgress('Widening stereo...', 0.89);
+        applyMSWiden(rendered, 1.25);
+        notifyProgress('Optimizing levels...', 0.95);
+        normalizePeak(rendered, -0.5);
+        notifyProgress('Encoding WAV...', 0.99);
+        renderedWavBytes = encodeWAV(rendered);
+        renderedBuffer = rendered;
+
+        notifyProgress('Done!', 1.0);
+        if (window.AndroidBridge && window.AndroidBridge.onRenderComplete) {
+          window.AndroidBridge.onRenderComplete(rendered.duration, renderedWavBytes.length);
+        }
+      }
+
+      window.SpatialReverbEngine = {
+        beginFileUpload: function () { inputChunks = []; },
+        appendFileChunk: function (b64) { inputChunks.push(b64); },
+        finishFileUpload: async function (fileName) {
+          try {
+            notifyProgress('Decoding audio...', 0.1);
+            const bin = atob(inputChunks.join(''));
+            inputChunks = [];
+            const bytes = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+
+            const AC = window.AudioContext || window.webkitAudioContext;
+            const tmp = new AC();
+            sourceBuffer = await tmp.decodeAudioData(bytes.buffer.slice(0));
+            await tmp.close();
+            renderedBuffer = null;
+            renderedWavBytes = null;
+
+            if (window.AndroidBridge && window.AndroidBridge.onFileDecoded) {
+              window.AndroidBridge.onFileDecoded(fileName, sourceBuffer.duration, sourceBuffer.sampleRate);
+            }
+            // Auto-process immediately using locked defaults
+            await renderLocked();
+          } catch (err) {
+            notifyError(err.message || err);
+          }
+        },
+        requestWavExport: function () {
+          if (!renderedWavBytes || !window.AndroidBridge) {
+            notifyError('No rendered audio available.');
+            return;
+          }
+          const chunkSize = 262144;
+          window.AndroidBridge.onWavExportStart();
+          for (let offset = 0; offset < renderedWavBytes.length; offset += chunkSize) {
+            const slice = renderedWavBytes.subarray(offset, Math.min(renderedWavBytes.length, offset + chunkSize));
+            window.AndroidBridge.onWavExportChunk(bytesToBase64(slice));
+          }
+          window.AndroidBridge.onWavExportComplete();
+        },
+        playPreview: async function (useWet) {
+          this.stopPreview();
+          const target = useWet && renderedBuffer ? renderedBuffer : sourceBuffer;
+          if (!target) return;
+          const AC = window.AudioContext || window.webkitAudioContext;
+          if (!playbackCtx) playbackCtx = new AC();
+          if (playbackCtx.state === 'suspended') await playbackCtx.resume();
+          const src = playbackCtx.createBufferSource();
+          src.buffer = target;
+          src.connect(playbackCtx.destination);
+          src.onended = function () {
+            activeSource = null;
+            if (window.AndroidBridge && window.AndroidBridge.onPlaybackEnded) {
+              window.AndroidBridge.onPlaybackEnded();
+            }
+          };
+          activeSource = src;
+          src.start(0);
+        },
+        stopPreview: function () {
+          if (activeSource) {
+            try { activeSource.stop(); } catch (_) {}
+            activeSource = null;
+          }
+        }
+      };
+    })();
+  </script>
+</body>
+</html>
